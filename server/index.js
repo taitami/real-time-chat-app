@@ -1,6 +1,6 @@
 import express from "express";
 import { Server } from "socket.io";
-import {fileURLToPath} from "url";
+import { fileURLToPath } from "url";
 import path from "path";
 import http from "http"
 import dotenv from "dotenv"
@@ -15,6 +15,8 @@ import Room from '../models/Room.js';
 import userRoutes from "./routes/userRoutes.js";
 import roomRoutes from "./routes/roomRoutes.js";
 import { createMemoizationLru } from '../utils/memoizeLru.js';
+import AuthProxy from './authProxy.js';
+import BiDirectionalPriorityQueue from './BiDirectionalPriorityQueue';
 
 dotenv.config({ path: path.join(path.dirname(fileURLToPath(import.meta.url)), '../.env') });
 const PORT = process.env.PORT || 3500;
@@ -25,11 +27,11 @@ const __dirname = path.dirname(__filename);
 
 const ADMIN = "Admin"
 
-app.use(cors({ 
-    origin: process.env.NODE_ENV === "production" ? false : ["http://localhost:5500", "http://127.0.0.1:5500", "http://localhost:3000"], 
+app.use(cors({
+    origin: process.env.NODE_ENV === "production" ? false : ["http://localhost:5500", "http://127.0.0.1:5500", "http://localhost:3000"],
 }));
-app.use(express.json()); 
-app.use(express.urlencoded({ extended: true })); 
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.use(passport.initialize());
@@ -52,19 +54,93 @@ const io = new Server(server, {
 
 const userSocketMap = new Map();
 
+
+const proxy = new AuthProxy('https://discord.com/api/v10', {
+    type: 'api_key',
+    apiKey: 'Bot ${process.env.DISCORD_BOT_TOKEN}',
+    rateLimit: {
+        maxRequests: 25,
+        windowMs: 60000
+    }
+});
+
+async function getDiscordChannelMessages(channelId, limit = 50, before) {
+    const params = { limit };
+    if (before) params.before = before;
+
+    return proxy.get(`/channels/${channelId}/messages`, params);
+}
+
+async function fetchDiscordMessages(channelId, limit = 20) {
+    try {
+        const messages = await getDiscordChannelMessages(channelId, limit);
+        return messages.map(msg => ({
+            timestamp: msg.timestamp,
+            username: msg.author.username,
+            content: msg.content
+        }));
+    } catch (error) {
+        console.error('Error fetching Discord messages:', error.message);
+        throw error;
+    }
+}
+
+const messageQueue = new BiDirectionalPriorityQueue();
+let isProcessing = false;
+
+async function processMessageQueue() {
+    if (isProcessing) return;
+
+    isProcessing = true;
+    while (messageQueue.getSize() > 0) {
+        const msg = messageQueue.dequeueHighest();
+        const { roomId, content, senderId } = msg;
+
+        try {
+            const message = new Message({
+                sender: senderId,
+                room: roomId,
+                content: content.trim()
+            });
+            await message.save();
+            await message.populate('sender', 'username avatar _id');
+
+            await Room.findByIdAndUpdate(roomId, { lastMessage: message._id });
+
+            const senderObjectForMemo = message.sender.toObject ? message.sender.toObject() : message.sender;
+            const preparedSenderData = getMemoizedSenderDataForSocket(senderObjectForMemo);
+
+            const messageForClient = {
+                _id: message._id,
+                content: message.content,
+                room: message.room,
+                sender: preparedSenderData,
+                createdAt: message.createdAt,
+                isEdited: message.isEdited,
+            };
+
+            io.to(roomId).emit('newMessage', messageForClient);
+        } catch (err) {
+            console.error('Error processing message from queue:', err);
+        }
+    }
+    isProcessing = false;
+}
+
+
 async function* messageHistoryIterator(roomId, batchSize = 10, delay = 500) {
     let skip = 0;
     let hasMoreMessages = true;
 
     while (hasMoreMessages) {
         const messages = await Message.find({ room: roomId })
-            .sort({ createdAt: -1 }) 
+            .sort({ createdAt: -1 })
             .skip(skip)
             .limit(batchSize)
             .populate('sender', 'username avatar');
 
         if (messages.length > 0) {
-            yield messages.reverse(); 
+            yield messages.reverse();
             skip += messages.length;
             await new Promise(resolve => setTimeout(resolve, delay));
         } else {
@@ -139,18 +215,18 @@ export default function initializeSocketHandlers(io) {
 
                 io.to(roomId).emit('roomUsers', {
                     roomId: roomId,
-                    users: room.participants 
+                    users: room.participants
                 });
 
-                const historyIterator = messageHistoryIterator(roomId, 10, 300); 
+                const historyIterator = messageHistoryIterator(roomId, 10, 300);
                 for await (const messageBatch of historyIterator) {
-                     if (socket.connected) { 
+                    if (socket.connected) {
                         socket.emit('messageHistoryBatch', { roomId, messages: messageBatch });
                     } else {
-                        break; 
+                        break;
                     }
                 }
-  socket.emit('messageHistoryComplete', { roomId });
+                socket.emit('messageHistoryComplete', { roomId });
 
             } catch (error) {
                 console.error('Join room error:', error);
@@ -158,8 +234,8 @@ export default function initializeSocketHandlers(io) {
             }
         });
 
-        socket.on('sendMessage', async ({ roomId, content }) => {
-            if (!content || !content.trim()) return; 
+        socket.on('sendMessage', async ({ roomId, content, priority = 0 }) => {
+            if (!content || !content.trim()) return;
             try {
                 const room = await Room.findById(roomId);
                 if (!room) {
@@ -170,35 +246,56 @@ export default function initializeSocketHandlers(io) {
                     socket.emit('error', { message: 'Cannot send message to a room you are not part of' });
                     return;
                 }
+                messageQueue.enqueue({
+                    roomId,
+                    content: content.trim(),
+                    senderId: socket.user._id
+                }, priority);
 
-                const message = new Message({
-                    sender: socket.user._id, 
-                    room: roomId,
-                    content: content.trim()
-                });
-                await message.save();
-                await message.populate('sender', 'username avatar _id'); 
+                processMessageQueue();
 
-                const senderObjectForMemo = message.sender.toObject ? message.sender.toObject() : message.sender;
-                const preparedSenderData = getMemoizedSenderDataForSocket(senderObjectForMemo);
+                // const message = new Message({
+                //     sender: socket.user._id, 
+                //     room: roomId,
+                //     content: content.trim()
+                // });
+                // await message.save();
+                // await message.populate('sender', 'username avatar _id'); 
 
-                room.lastMessage = message._id;
-                await room.save();
+                // const senderObjectForMemo = message.sender.toObject ? message.sender.toObject() : message.sender;
+                // const preparedSenderData = getMemoizedSenderDataForSocket(senderObjectForMemo);
 
-                const messageForClient = {
-                    _id: message._id,
-                    content: message.content,
-                    room: message.room, 
-                    sender: preparedSenderData, 
-                    createdAt: message.createdAt,
-                    isEdited: message.isEdited,
-                };
+                //     room.lastMessage = message._id;
+                //     await room.save();
 
-                io.to(roomId).emit('newMessage', messageForClient);
+                //     const messageForClient = {
+                //         _id: message._id,
+                //         content: message.content,
+                //         room: message.room, 
+                //         sender: preparedSenderData, 
+                //         createdAt: message.createdAt,
+                //         isEdited: message.isEdited,
+                //     };
+
+                //     io.to(roomId).emit('newMessage', messageForClient);
 
             } catch (error) {
                 console.error('Send message error:', error);
                 socket.emit('error', { message: 'Error sending message' });
+            }
+        });
+
+        socket.on('getDiscordHistory', async ({ channelId, limit }) => {
+            try {
+                if (!channelId) {
+                    socket.emit('error', { message: 'Channel ID is required' });
+                    return;
+                }
+
+                const messages = await fetchDiscordMessages(channelId, limit || 20);
+                socket.emit('discordMessageHistory', { channelId, messages });
+            } catch (err) {
+                socket.emit('error', { message: 'Failed to get Discord messages' });
             }
         });
 
@@ -211,14 +308,14 @@ export default function initializeSocketHandlers(io) {
                 if (!message) {
                     return socket.emit('error', { message: 'Message not found' });
                 }
-      
+
                 if (message.sender.toString() !== socket.user._id.toString()) {
                     return socket.emit('error', { message: 'You are not authorized to edit this message' });
                 }
-      
+
                 message.content = newContent.trim();
                 message.isEdited = true;
-      
+
                 await message.save();
                 await message.populate('sender', 'username avatar');
 
@@ -232,27 +329,27 @@ export default function initializeSocketHandlers(io) {
         socket.on('deleteMessage', async ({ messageId }) => {
             try {
                 const message = await Message.findById(messageId);
-        
+
                 if (!message) {
                     return socket.emit('error', { message: 'Message not found' });
                 }
-        
-                const roomId = message.room.toString(); 
-        
+
+                const roomId = message.room.toString();
+
                 if (message.sender.toString() !== socket.user._id.toString()) {
-                   
+
                     return socket.emit('error', { message: 'You are not authorized to delete this message' });
                 }
-        
+
                 await Message.findByIdAndDelete(messageId);
-        
+
                 const room = await Room.findById(roomId);
                 if (room) {
                     if (room.lastMessage && room.lastMessage.toString() === messageId) {
                         const previousMessages = await Message.find({ room: roomId })
-                            .sort({ createdAt: -1 }) 
-                            .limit(1);         
-        
+                            .sort({ createdAt: -1 })
+                            .limit(1);
+
                         if (previousMessages.length > 0) {
                             room.lastMessage = previousMessages[0]._id;
                         } else {
@@ -261,10 +358,10 @@ export default function initializeSocketHandlers(io) {
                         await room.save();
                     }
                 }
-        
+
                 io.to(roomId).emit('messageDeleted', {
                     messageId: messageId,
-                    roomId: roomId,       
+                    roomId: roomId,
                 })
             } catch (error) {
                 console.error('Delete message error:', error);
@@ -276,16 +373,16 @@ export default function initializeSocketHandlers(io) {
             console.log(`User ${socket.user.username} (ID: ${socket.user._id}, Socket: ${socket.id}) disconnected`);
             userSocketMap.delete(socket.user._id.toString());
             try {
-               const user = await User.findByIdAndUpdate(socket.user._id, { onlineStatus: false, lastSeen: new Date() });
-               if (user) {
-                   user.rooms.forEach(roomId => {
-                       io.to(roomId.toString()).emit('userLeft', {
-                           userId: user._id,
-                           username: user.username,
-                           message: `${user.username} has left.`
-                       });
-                   });
-               }
+                const user = await User.findByIdAndUpdate(socket.user._id, { onlineStatus: false, lastSeen: new Date() });
+                if (user) {
+                    user.rooms.forEach(roomId => {
+                        io.to(roomId.toString()).emit('userLeft', {
+                            userId: user._id,
+                            username: user.username,
+                            message: `${user.username} has left.`
+                        });
+                    });
+                }
             } catch (error) {
                 console.error("Error updating user status on disconnect:", error);
             }
